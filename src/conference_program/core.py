@@ -192,13 +192,27 @@ def _cell_to_python(value: Any) -> Any:
 
 @dataclass
 class ScheduleConfig:
-    """Global timetable configuration: days, rooms, time range, and granularity."""
+    """Global timetable configuration: days, per-day rooms, time range, granularity."""
 
     days: list[date] = field(default_factory=list)
-    rooms: list[str] = field(default_factory=list)
+    rooms_by_day: dict[date, list[str]] = field(default_factory=dict)
     start_time: time = time(9, 0)
     end_time: time = time(18, 0)
     slot_minutes: int = 15
+
+    def rooms_for_day(self, day: date) -> list[str]:
+        """Return the configured rooms for a specific conference day."""
+        return list(self.rooms_by_day.get(day, []))
+
+    @property
+    def all_rooms(self) -> list[str]:
+        """Return the union of rooms across all days, preserving first-seen order."""
+        seen: dict[str, None] = {}
+        for d in self.days:
+            for r in self.rooms_by_day.get(d, []):
+                if r not in seen:
+                    seen[r] = None
+        return list(seen.keys())
 
 
 @dataclass

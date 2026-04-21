@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import string
 import uuid
 from collections import Counter
 from dataclasses import dataclass
@@ -297,18 +298,35 @@ def main() -> None:
             disabled=not st.session_state.get("sessions"),
         ):
             _export_dialog()
+        if st.button(
+            "Web (HTML) 出力",
+            key="btn_html_export",
+            width="stretch",
+            disabled=not st.session_state.get("sessions"),
+        ):
+            _html_export_dialog()
 
         with st.expander("スケジュール設定", expanded=False):
             st.date_input("会期初日", key="cfg_start_date")
             st.number_input(
                 "会期日数", min_value=1, max_value=14, step=1, key="cfg_num_days"
             )
-            st.text_area(
-                "会場（1行に1会場）",
-                key="cfg_rooms_text",
-                height=110,
-                help="会場名を1行ずつ入力してください。",
-            )
+
+            start_date = st.session_state["cfg_start_date"]
+            num_days = int(st.session_state["cfg_num_days"])
+            for i in range(num_days):
+                day = start_date + timedelta(days=i)
+                rooms_key = f"cfg_rooms_text_{i}"
+                if rooms_key not in st.session_state:
+                    st.session_state[rooms_key] = st.session_state.get(
+                        "cfg_rooms_text_0", DEFAULT_ROOMS_TEXT
+                    )
+                st.text_area(
+                    f"{_format_day(day)} の会場（1行に1会場）",
+                    key=rooms_key,
+                    height=90,
+                )
+
             tc1, tc2 = st.columns(2)
             with tc1:
                 st.time_input("開始時刻", key="cfg_start_time", step=timedelta(minutes=15))
@@ -470,12 +488,14 @@ def _compute_extras() -> dict[str, str]:
     return extras
 
 
+DEFAULT_ROOMS_TEXT: str = "第1会場\n第2会場\n第3会場"
+
+
 def _init_schedule_defaults() -> None:
     """Seed default schedule settings and empty session list on first run."""
     defaults = {
         "cfg_start_date": date.today(),
         "cfg_num_days": 1,
-        "cfg_rooms_text": "第1会場\n第2会場\n第3会場",
         "cfg_start_time": time(9, 0),
         "cfg_end_time": time(18, 0),
         "cfg_slot_minutes": 15,
@@ -483,19 +503,32 @@ def _init_schedule_defaults() -> None:
     for key, value in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = value
+    if "cfg_rooms_text_0" not in st.session_state:
+        # Migrate from a legacy single-text key if present
+        legacy = st.session_state.pop("cfg_rooms_text", None)
+        st.session_state["cfg_rooms_text_0"] = legacy or DEFAULT_ROOMS_TEXT
     if "sessions" not in st.session_state:
         st.session_state["sessions"] = []
+
+
+def _parse_rooms_text(text: str) -> list[str]:
+    """Split a multi-line rooms text into a clean list."""
+    return [line.strip() for line in (text or "").splitlines() if line.strip()]
 
 
 def _current_schedule_config() -> ScheduleConfig:
     """Build a ScheduleConfig from the current sidebar session state."""
     start_date: date = st.session_state["cfg_start_date"]
     num_days: int = int(st.session_state["cfg_num_days"])
-    rooms_text: str = st.session_state["cfg_rooms_text"] or ""
-    rooms = [line.strip() for line in rooms_text.splitlines() if line.strip()]
+    days = [start_date + timedelta(days=i) for i in range(num_days)]
+    rooms_by_day: dict[date, list[str]] = {}
+    for i, d in enumerate(days):
+        rooms_by_day[d] = _parse_rooms_text(
+            st.session_state.get(f"cfg_rooms_text_{i}", "")
+        )
     return ScheduleConfig(
-        days=[start_date + timedelta(days=i) for i in range(num_days)],
-        rooms=rooms,
+        days=days,
+        rooms_by_day=rooms_by_day,
         start_time=st.session_state["cfg_start_time"],
         end_time=st.session_state["cfg_end_time"],
         slot_minutes=int(st.session_state["cfg_slot_minutes"]),
@@ -509,19 +542,20 @@ def _format_day(d: date) -> str:
 
 def _render_schedule_view(cfg: ScheduleConfig, sessions: list[Session]) -> None:
     """Render the schedule grid, one tab per conference day."""
-    if not cfg.rooms:
-        st.info("サイドバーの「スケジュール設定」で会場を入力してください。")
-        return
     if cfg.end_time <= cfg.start_time:
         st.error("終了時刻は開始時刻より後に設定してください。")
         return
     if not cfg.days:
         st.info("サイドバーの「スケジュール設定」で会期日数を指定してください。")
         return
+    if not cfg.all_rooms:
+        st.info("サイドバーの「スケジュール設定」で各日の会場を入力してください。")
+        return
 
     day_tabs = st.tabs([_format_day(d) for d in cfg.days])
     for idx, day in enumerate(cfg.days):
         with day_tabs[idx]:
+            day_rooms = cfg.rooms_for_day(day)
             day_sessions = [s for s in sessions if s.day == day]
             btn_col, _spacer = st.columns([2, 8])
             with btn_col:
@@ -531,9 +565,12 @@ def _render_schedule_view(cfg: ScheduleConfig, sessions: list[Session]) -> None:
                     width="stretch",
                 ):
                     _open_add_session_dialog_for_day(day, cfg)
+            if not day_rooms:
+                st.info(f"{_format_day(day)} の会場が未設定です。")
+                continue
             _render_day_session_table(day_sessions)
             st.markdown(
-                _render_schedule_grid_html(cfg, day_sessions),
+                _render_schedule_grid_html(cfg, day, day_sessions),
                 unsafe_allow_html=True,
             )
 
@@ -543,23 +580,22 @@ def _minutes_from_midnight(t: time) -> int:
     return t.hour * 60 + t.minute
 
 
-def _render_schedule_grid_html(cfg: ScheduleConfig, sessions: list[Session]) -> str:
-    """Render the timetable grid with session blocks placed by absolute time.
-
-    `cfg.slot_minutes` controls only the visual guide-line spacing; each
-    session is positioned precisely by its `start_time` / `end_time`.
-    """
+def _render_schedule_grid_html(
+    cfg: ScheduleConfig, day: date, sessions: list[Session]
+) -> str:
+    """Render the timetable grid for a given day using that day's configured rooms."""
+    rooms = cfg.rooms_for_day(day)
     slots = generate_time_slots(cfg.start_time, cfg.end_time, cfg.slot_minutes)
     start_min = _minutes_from_midnight(cfg.start_time)
     total_min = _minutes_from_midnight(cfg.end_time) - start_min
     body_height = total_min * PX_PER_MINUTE
     slot_px = cfg.slot_minutes * PX_PER_MINUTE
-    cols_template = f"{TIME_COL_WIDTH_PX}px repeat({len(cfg.rooms)}, 1fr)"
+    cols_template = f"{TIME_COL_WIDTH_PX}px repeat({len(rooms)}, 1fr)"
 
     parts: list[str] = ['<div class="sched-wrap">']
     parts.append(f'<div class="sched-header" style="grid-template-columns:{cols_template}">')
     parts.append("<div></div>")
-    for room in cfg.rooms:
+    for room in rooms:
         parts.append(f"<div>{escape(room)}</div>")
     parts.append("</div>")
 
@@ -575,7 +611,7 @@ def _render_schedule_grid_html(cfg: ScheduleConfig, sessions: list[Session]) -> 
             f'{slot.strftime("%H:%M")}</span>'
         )
     parts.append("</div>")
-    for room in cfg.rooms:
+    for room in rooms:
         parts.append(
             f'<div class="room-col" style="background-size:100% {slot_px}px">'
         )
@@ -642,9 +678,9 @@ def _render_talk_tile_html(talk: Talk, sub_by_id: dict[str, Submission]) -> str:
 @st.dialog("セッションを追加", width="medium")
 def _add_session_dialog(cfg: ScheduleConfig) -> None:
     """Modal dialog to create a new session at a specific day/room/time range."""
-    if not cfg.days or not cfg.rooms:
+    if not cfg.days:
         st.warning(
-            "先にサイドバーの「スケジュール設定」で会期日と会場を設定してください。"
+            "先にサイドバーの「スケジュール設定」で会期日を設定してください。"
         )
         return
 
@@ -652,7 +688,15 @@ def _add_session_dialog(cfg: ScheduleConfig) -> None:
     day = pending_day if pending_day in cfg.days else cfg.days[0]
     st.caption(f"日付: **{_format_day(day)}**")
 
-    room = st.selectbox("会場", options=cfg.rooms, key="new_ss_room")
+    day_rooms = cfg.rooms_for_day(day)
+    if not day_rooms:
+        st.warning(
+            f"{_format_day(day)} の会場が未設定です。"
+            " サイドバーの「スケジュール設定」から設定してください。"
+        )
+        return
+
+    room = st.selectbox("会場", options=day_rooms, key="new_ss_room")
 
     default_end_min = min(
         _minutes_from_midnight(cfg.start_time) + 60,
@@ -800,12 +844,16 @@ def _serialize_project() -> dict:
     """Convert schedule settings, submissions, and sessions into a JSON dict."""
     sessions: list[Session] = st.session_state.get("sessions", [])
     submissions: list[Submission] = st.session_state.get("submissions") or []
+    num_days = int(st.session_state["cfg_num_days"])
+    rooms_text_per_day = [
+        st.session_state.get(f"cfg_rooms_text_{i}", "") for i in range(num_days)
+    ]
     return {
         "version": PROJECT_FILE_VERSION,
         "schedule_config": {
             "start_date": st.session_state["cfg_start_date"].isoformat(),
-            "num_days": int(st.session_state["cfg_num_days"]),
-            "rooms_text": st.session_state["cfg_rooms_text"],
+            "num_days": num_days,
+            "rooms_text_per_day": rooms_text_per_day,
             "start_time": st.session_state["cfg_start_time"].strftime("%H:%M"),
             "end_time": st.session_state["cfg_end_time"].strftime("%H:%M"),
             "slot_minutes": int(st.session_state["cfg_slot_minutes"]),
@@ -858,8 +906,15 @@ def _deserialize_project(data: dict) -> None:
         st.session_state["cfg_start_date"] = date.fromisoformat(cfg["start_date"])
     if "num_days" in cfg:
         st.session_state["cfg_num_days"] = int(cfg["num_days"])
-    if "rooms_text" in cfg:
-        st.session_state["cfg_rooms_text"] = cfg["rooms_text"]
+    rooms_per_day: list[str] = cfg.get("rooms_text_per_day") or []
+    if not rooms_per_day and "rooms_text" in cfg:
+        rooms_per_day = [cfg["rooms_text"]]  # backward-compat for older files
+    num_days = int(cfg.get("num_days", len(rooms_per_day) or 1))
+    for i in range(num_days):
+        value = rooms_per_day[i] if i < len(rooms_per_day) else (
+            rooms_per_day[0] if rooms_per_day else DEFAULT_ROOMS_TEXT
+        )
+        st.session_state[f"cfg_rooms_text_{i}"] = value
     if "start_time" in cfg:
         st.session_state["cfg_start_time"] = time.fromisoformat(cfg["start_time"])
     if "end_time" in cfg:
@@ -956,6 +1011,628 @@ def _render_project_persistence() -> None:
                 return
             st.session_state["_pending_restore"] = data
             st.rerun()
+
+
+EN_WEEKDAYS: tuple[str, ...] = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+@dataclass
+class _HtmlExportOpts:
+    """Options controlling the standalone HTML program output."""
+
+    title: str
+    language: str  # "ja" | "en"
+    pdf_url_field: tuple[str, str] | None  # (column_name, kind) or None
+
+
+def _format_day_en(d: date) -> str:
+    """Format a date as 'M/D (Mon)' using English weekday abbreviations."""
+    return f"{d.month}/{d.day} ({EN_WEEKDAYS[d.weekday()]})"
+
+
+_HTML_I18N = {
+    "ja": {
+        "chairPrefix": "座長: ",
+        "authors": "著者",
+        "category": "分野",
+        "type": "形式",
+        "keywords": "キーワード",
+        "openPdf": "要旨PDFを開く",
+        "untitled": "(無題)",
+    },
+    "en": {
+        "chairPrefix": "Chair: ",
+        "authors": "Authors",
+        "category": "Category",
+        "type": "Type",
+        "keywords": "Keywords",
+        "openPdf": "Open abstract PDF",
+        "untitled": "(Untitled)",
+    },
+}
+
+
+_HTML_CSS = """
+* { box-sizing: border-box; }
+body {
+    font-family: system-ui, -apple-system, "Hiragino Kaku Gothic ProN",
+        "Yu Gothic", sans-serif;
+    margin: 16px;
+    background: #fff;
+    color: #111;
+}
+.program-title { font-size: 1.4rem; margin: 0 0 1rem 0; }
+.day-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px;
+    border-bottom: 2px solid #d9dce2;
+    margin-bottom: 12px;
+}
+.day-tab {
+    padding: 6px 14px;
+    background: #f0f0f0;
+    border: none;
+    cursor: pointer;
+    border-radius: 4px 4px 0 0;
+    font: inherit;
+    color: #444;
+}
+.day-tab.active {
+    background: #1565c0;
+    color: #fff;
+    font-weight: 600;
+}
+.day-panel[hidden] { display: none; }
+.grid {
+    border: 1px solid #d9dce2;
+    border-radius: 6px;
+    overflow: hidden;
+    background: #fff;
+    font-size: 0.78rem;
+}
+.grid-header, .grid-body { display: grid; }
+.grid-header { background: #eceef3; font-weight: 600; }
+.grid-header > div {
+    padding: 6px 8px;
+    border-right: 1px solid #d9dce2;
+    border-bottom: 1px solid #d9dce2;
+    text-align: center;
+}
+.grid-header > div:last-child { border-right: none; }
+.grid-body { position: relative; }
+.time-axis {
+    position: relative;
+    background: #f7f7fa;
+    border-right: 1px solid #d9dce2;
+}
+.time-label {
+    position: absolute;
+    right: 6px;
+    color: #6b6f76;
+    font-size: 0.7rem;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+    padding-top: 1px;
+}
+.room-col {
+    position: relative;
+    border-right: 1px solid #eceef3;
+    background-image: linear-gradient(#eceef3 1px, transparent 1px);
+    background-repeat: repeat-y;
+}
+.room-col:last-child { border-right: none; }
+.session-block {
+    position: absolute;
+    left: 3px;
+    right: 3px;
+    background: #e3f2fd;
+    border: 1px solid #90caf9;
+    border-radius: 4px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    line-height: 1.2;
+}
+.session-header {
+    padding: 3px 6px;
+    background: rgba(255, 255, 255, 0.55);
+    border-bottom: 1px solid #90caf9;
+    flex: 0 0 auto;
+}
+.session-time {
+    color: #1565c0;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    font-size: 0.68rem;
+}
+.session-title {
+    font-weight: 600;
+    color: #0d3b6b;
+    margin-top: 1px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.session-chair {
+    color: #5f6368;
+    font-size: 0.66rem;
+    margin-top: 1px;
+}
+.session-talks-row {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: row;
+    min-height: 0;
+}
+.talk-tile {
+    flex: 1 1 0;
+    min-width: 0;
+    padding: 3px 5px;
+    background: #fff8e1;
+    border-right: 1px solid #ffca28;
+    overflow: hidden;
+    cursor: pointer;
+    transition: background 0.12s ease;
+}
+.talk-tile:hover { background: #ffe69a; }
+.talk-tile:last-child { border-right: none; }
+.talk-time {
+    color: #a47300;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    font-size: 0.62rem;
+}
+.talk-title {
+    font-weight: 600;
+    color: #3e2723;
+    margin-top: 1px;
+    overflow: hidden;
+}
+.talk-authors {
+    color: #5f6368;
+    font-size: 0.62rem;
+    margin-top: 1px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.session-empty {
+    flex: 1 1 auto;
+    padding: 4px 6px;
+    color: #8a8d91;
+    font-size: 0.66rem;
+    font-style: italic;
+}
+.modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.5);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 100;
+    padding: 16px;
+}
+.modal-backdrop[hidden] { display: none; }
+.modal {
+    background: #fff;
+    max-width: 640px;
+    width: 100%;
+    max-height: 85vh;
+    overflow-y: auto;
+    border-radius: 8px;
+    padding: 24px 28px;
+    position: relative;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+    font-size: 0.9rem;
+}
+.modal-close {
+    position: absolute;
+    top: 8px;
+    right: 14px;
+    background: none;
+    border: none;
+    font-size: 22px;
+    cursor: pointer;
+    color: #6b6f76;
+    line-height: 1;
+}
+.modal h2 { margin: 0 0 6px 0; font-size: 1.2rem; color: #111; }
+.modal .time-room { color: #5f6368; margin-bottom: 14px; }
+.modal .field { margin-bottom: 10px; }
+.modal .field-label {
+    font-weight: 600;
+    color: #333;
+    font-size: 0.82rem;
+    display: inline-block;
+    margin-right: 6px;
+}
+.modal .abstract {
+    white-space: pre-wrap;
+    background: #f7f7fa;
+    padding: 10px 12px;
+    border-radius: 4px;
+    margin-top: 4px;
+    line-height: 1.5;
+}
+.modal .chip {
+    display: inline-block;
+    background: #e0f2f1;
+    color: #00695c;
+    padding: 2px 8px;
+    border-radius: 12px;
+    font-size: 0.75rem;
+    margin: 0 4px 4px 0;
+}
+.modal a { color: #1565c0; }
+"""
+
+_HTML_JS = """
+const data = JSON.parse(document.getElementById('program-data').textContent);
+const dayTabsEl = document.getElementById('day-tabs');
+const dayPanelsEl = document.getElementById('day-panels');
+const modalBackdrop = document.getElementById('modal-backdrop');
+const modalBody = document.getElementById('modal-body');
+const modalClose = document.querySelector('.modal-close');
+
+function escapeHtml(s) {
+    if (s == null) return '';
+    return String(s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function selectDay(idx) {
+    document.querySelectorAll('.day-tab').forEach((el, i) => {
+        el.classList.toggle('active', i === idx);
+    });
+    document.querySelectorAll('.day-panel').forEach((el, i) => {
+        el.hidden = i !== idx;
+    });
+}
+
+function renderTabs() {
+    data.days.forEach((day, idx) => {
+        const btn = document.createElement('button');
+        btn.className = 'day-tab' + (idx === 0 ? ' active' : '');
+        btn.textContent = day.label;
+        btn.addEventListener('click', () => selectDay(idx));
+        dayTabsEl.appendChild(btn);
+    });
+}
+
+function renderPanels() {
+    data.days.forEach((day, idx) => {
+        const panel = document.createElement('div');
+        panel.className = 'day-panel';
+        panel.hidden = idx !== 0;
+        panel.appendChild(buildGrid(day));
+        dayPanelsEl.appendChild(panel);
+    });
+}
+
+function buildGrid(day) {
+    const rooms = day.rooms || [];
+    const startMin = data.startMinutes;
+    const endMin = data.endMinutes;
+    const slotMin = data.slotMinutes;
+    const ppm = data.pxPerMinute;
+    const totalMin = endMin - startMin;
+    const bodyHeight = totalMin * ppm;
+    const cols = '56px repeat(' + rooms.length + ', 1fr)';
+
+    const wrap = document.createElement('div');
+    wrap.className = 'grid';
+
+    const header = document.createElement('div');
+    header.className = 'grid-header';
+    header.style.gridTemplateColumns = cols;
+    header.appendChild(document.createElement('div'));
+    rooms.forEach((room) => {
+        const cell = document.createElement('div');
+        cell.textContent = room;
+        header.appendChild(cell);
+    });
+    wrap.appendChild(header);
+
+    const body = document.createElement('div');
+    body.className = 'grid-body';
+    body.style.gridTemplateColumns = cols;
+    body.style.height = bodyHeight + 'px';
+
+    const timeAxis = document.createElement('div');
+    timeAxis.className = 'time-axis';
+    for (let m = startMin; m < endMin; m += slotMin) {
+        const lbl = document.createElement('span');
+        lbl.className = 'time-label';
+        lbl.style.top = ((m - startMin) * ppm) + 'px';
+        const h = Math.floor(m / 60);
+        const mm = m % 60;
+        lbl.textContent = String(h).padStart(2, '0') + ':' + String(mm).padStart(2, '0');
+        timeAxis.appendChild(lbl);
+    }
+    body.appendChild(timeAxis);
+
+    rooms.forEach((room) => {
+        const col = document.createElement('div');
+        col.className = 'room-col';
+        col.style.backgroundSize = '100% ' + (slotMin * ppm) + 'px';
+        day.sessions.filter((s) => s.room === room).forEach((session) => {
+            col.appendChild(buildSessionBlock(session));
+        });
+        body.appendChild(col);
+    });
+    wrap.appendChild(body);
+    return wrap;
+}
+
+function buildSessionBlock(session) {
+    const ppm = data.pxPerMinute;
+    const startMin = data.startMinutes;
+    const top = Math.max(0, (session.startMinutes - startMin) * ppm);
+    const height = Math.max(24, (session.endMinutes - session.startMinutes) * ppm);
+    const block = document.createElement('div');
+    block.className = 'session-block';
+    block.style.top = top + 'px';
+    block.style.height = height + 'px';
+
+    const header = document.createElement('div');
+    header.className = 'session-header';
+    header.innerHTML =
+        '<div class="session-time">' +
+        session.startTime + ' – ' + session.endTime +
+        '</div>' +
+        '<div class="session-title">' + escapeHtml(session.title || data.i18n.untitled) + '</div>' +
+        (session.chair ? '<div class="session-chair">' + data.i18n.chairPrefix + escapeHtml(session.chair) + '</div>' : '');
+    block.appendChild(header);
+
+    if (session.talks && session.talks.length > 0) {
+        const row = document.createElement('div');
+        row.className = 'session-talks-row';
+        session.talks.forEach((talk) => row.appendChild(buildTalkTile(talk)));
+        block.appendChild(row);
+    }
+    return block;
+}
+
+function buildTalkTile(talk) {
+    const tile = document.createElement('div');
+    tile.className = 'talk-tile';
+    tile.innerHTML =
+        '<div class="talk-time">' + talk.startTime + '–' + talk.endTime + '</div>' +
+        '<div class="talk-title">' + escapeHtml(talk.title) + '</div>' +
+        (talk.authors && talk.authors.length > 0
+            ? '<div class="talk-authors">' + escapeHtml(talk.authors.join(', ')) + '</div>'
+            : '');
+    tile.addEventListener('click', () => showTalkModal(talk));
+    return tile;
+}
+
+function showTalkModal(talk) {
+    let html = '<h2>' + escapeHtml(talk.title) + '</h2>';
+    html += '<div class="time-room">' + talk.startTime + ' – ' + talk.endTime + '</div>';
+
+    if (talk.authors && talk.authors.length > 0) {
+        const list = talk.authors.map((a, i) => {
+            const aff = (talk.affiliations && talk.affiliations[i]) || '';
+            return aff ? escapeHtml(a) + ' (' + escapeHtml(aff) + ')' : escapeHtml(a);
+        }).join(', ');
+        html += '<div class="field"><span class="field-label">' + data.i18n.authors + ':</span>' + list + '</div>';
+    }
+    if (talk.category) {
+        html += '<div class="field"><span class="field-label">' + data.i18n.category + ':</span>' + escapeHtml(talk.category) + '</div>';
+    }
+    if (talk.presentationType) {
+        html += '<div class="field"><span class="field-label">' + data.i18n.type + ':</span>' + escapeHtml(talk.presentationType) + '</div>';
+    }
+    if (talk.keywords && talk.keywords.length > 0) {
+        const chips = talk.keywords.map((k) => '<span class="chip">' + escapeHtml(k) + '</span>').join('');
+        html += '<div class="field"><span class="field-label">' + data.i18n.keywords + ':</span>' + chips + '</div>';
+    }
+    if (talk.pdfUrl) {
+        html += '<div class="field"><a href="' + escapeHtml(talk.pdfUrl) + '" target="_blank" rel="noopener">' + data.i18n.openPdf + '</a></div>';
+    }
+    if (talk.extras) {
+        Object.entries(talk.extras).forEach(([k, v]) => {
+            if (v) {
+                html += '<div class="field"><span class="field-label">' + escapeHtml(k) + ':</span>' + escapeHtml(v) + '</div>';
+            }
+        });
+    }
+
+    modalBody.innerHTML = html;
+    modalBackdrop.hidden = false;
+}
+
+function closeModal() { modalBackdrop.hidden = true; }
+
+modalClose.addEventListener('click', closeModal);
+modalBackdrop.addEventListener('click', (e) => {
+    if (e.target === modalBackdrop) closeModal();
+});
+document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeModal();
+});
+
+renderTabs();
+renderPanels();
+"""
+
+_HTML_TEMPLATE = string.Template(
+    """<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>$title</title>
+<style>$css</style>
+</head>
+<body>
+<h1 class="program-title">$title</h1>
+<div class="day-tabs" id="day-tabs"></div>
+<div class="day-panels" id="day-panels"></div>
+
+<div class="modal-backdrop" id="modal-backdrop" hidden>
+  <div class="modal" role="dialog" aria-modal="true">
+    <button class="modal-close" aria-label="閉じる">×</button>
+    <div class="modal-body" id="modal-body"></div>
+  </div>
+</div>
+
+<script id="program-data" type="application/json">$data_json</script>
+<script>$js</script>
+</body>
+</html>
+"""
+)
+
+
+def _build_program_html(
+    sessions: list[Session],
+    cfg: ScheduleConfig,
+    sub_by_id: dict[str, Submission],
+    opts: _HtmlExportOpts,
+) -> str:
+    """Render the program as a single self-contained HTML string."""
+    day_formatter = _format_day if opts.language == "ja" else _format_day_en
+    days_payload = []
+    for d in cfg.days:
+        day_sessions = sorted(
+            (s for s in sessions if s.day == d),
+            key=lambda s: (s.start_time, s.room),
+        )
+        days_payload.append(
+            {
+                "label": day_formatter(d),
+                "date": d.isoformat(),
+                "rooms": cfg.rooms_for_day(d),
+                "sessions": [
+                    _session_to_payload(s, sub_by_id, opts) for s in day_sessions
+                ],
+            }
+        )
+
+    payload = {
+        "title": opts.title,
+        "startMinutes": _minutes_from_midnight(cfg.start_time),
+        "endMinutes": _minutes_from_midnight(cfg.end_time),
+        "slotMinutes": cfg.slot_minutes,
+        "pxPerMinute": PX_PER_MINUTE,
+        "days": days_payload,
+        "i18n": _HTML_I18N.get(opts.language, _HTML_I18N["ja"]),
+    }
+    data_json = json.dumps(payload, ensure_ascii=False).replace("</", r"<\/")
+    return _HTML_TEMPLATE.substitute(
+        title=escape(opts.title),
+        css=_HTML_CSS,
+        js=_HTML_JS,
+        data_json=data_json,
+    )
+
+
+def _session_to_payload(
+    session: Session, sub_by_id: dict[str, Submission], opts: _HtmlExportOpts
+) -> dict:
+    return {
+        "id": session.id,
+        "room": session.room,
+        "startTime": session.start_time.strftime("%H:%M"),
+        "endTime": session.end_time.strftime("%H:%M"),
+        "startMinutes": _minutes_from_midnight(session.start_time),
+        "endMinutes": _minutes_from_midnight(session.end_time),
+        "title": session.title,
+        "chair": session.chair,
+        "talks": [
+            _talk_to_payload(t, sub_by_id, opts)
+            for t in sorted(session.talks, key=lambda x: x.start_time)
+        ],
+    }
+
+
+def _talk_to_payload(
+    talk: Talk, sub_by_id: dict[str, Submission], opts: _HtmlExportOpts
+) -> dict:
+    sub = sub_by_id.get(talk.submission_id)
+    pdf_url = ""
+    if opts.pdf_url_field and sub:
+        col, kind = opts.pdf_url_field
+        pdf_url = _get_field_value(sub, col, kind)
+    return {
+        "id": talk.id,
+        "startTime": talk.start_time.strftime("%H:%M"),
+        "endTime": talk.end_time.strftime("%H:%M"),
+        "title": talk.title_override or (sub.title if sub else ""),
+        "authors": sub.authors if sub else [],
+        "affiliations": sub.affiliations if sub else [],
+        "keywords": sub.keywords if sub else [],
+        "category": sub.category if sub else "",
+        "presentationType": sub.presentation_type if sub else "",
+        "extras": dict(sub.extras) if sub else {},
+        "pdfUrl": pdf_url,
+    }
+
+
+@st.dialog("Webプログラム出力 (HTML)", width="medium")
+def _html_export_dialog() -> None:
+    """Modal: configure HTML output options and download a single self-contained file."""
+    sessions: list[Session] = st.session_state.get("sessions", [])
+    submissions: list[Submission] = st.session_state.get("submissions") or []
+    if not sessions:
+        st.info("出力するセッションがありません。")
+        return
+
+    title = st.text_input(
+        "タイトル",
+        value=st.session_state.get("html_exp_title", "学術講演会プログラム"),
+        key="html_exp_title",
+    )
+    language = st.radio(
+        "言語",
+        options=["ja", "en"],
+        format_func=lambda x: "日本語" if x == "ja" else "English",
+        horizontal=True,
+        key="html_exp_language",
+    )
+
+    pdf_spec: tuple[str, str] | None = None
+    pdf_fields = [f for f in _filterable_fields(submissions) if f[2] in ("extras", "raw")]
+    if pdf_fields:
+        labels = ["（なし）", *[f[0] for f in pdf_fields]]
+        picked = st.selectbox(
+            "要旨PDFのURLを含むカラム（任意）",
+            options=labels,
+            key="html_exp_pdf_field",
+            help="選択したカラムの値がURLとして、詳細モーダルにPDFリンクを表示します。",
+        )
+        if picked != "（なし）":
+            _, col_name, kind = pdf_fields[labels.index(picked) - 1]
+            pdf_spec = (col_name, kind)
+
+    opts = _HtmlExportOpts(
+        title=title or "学術講演会プログラム",
+        language=str(language),
+        pdf_url_field=pdf_spec,
+    )
+    cfg = _current_schedule_config()
+    sub_by_id = {s.id: s for s in submissions}
+    html_str = _build_program_html(sessions, cfg, sub_by_id, opts)
+
+    st.download_button(
+        "HTMLをダウンロード",
+        data=html_str.encode("utf-8"),
+        file_name=f"program_{date.today().isoformat()}.html",
+        mime="text/html",
+        type="primary",
+        width="stretch",
+        key="btn_html_exp_download",
+    )
+    st.caption(
+        "単一のHTMLファイルです。Webサーバに置くかiframeで埋め込んで利用できます。"
+    )
 
 
 @dataclass
@@ -1072,7 +1749,9 @@ def _build_program_workbook(
         sheet_title = day.strftime("%m-%d")
         ws = wb.create_sheet(title=sheet_title)
         day_sessions = [s for s in sessions if s.day == day]
-        _write_day_sheet(ws, day, day_sessions, cfg.rooms, sub_by_id, opts)
+        _write_day_sheet(
+            ws, day, day_sessions, cfg.rooms_for_day(day), sub_by_id, opts
+        )
     return wb
 
 
@@ -1381,7 +2060,7 @@ def _auto_generate_sessions(
     new_sessions: list[Session] = []
     skipped_rooms = 0
     for day in cfg.days:
-        for room in cfg.rooms:
+        for room in cfg.rooms_for_day(day):
             if not replace and skip_filled and (day, room) in filled_pairs:
                 skipped_rooms += 1
                 continue
@@ -1420,9 +2099,11 @@ def _edit_session_dialog(session_id: str, cfg: ScheduleConfig) -> None:
         return
 
     st.caption(f"日付: **{_format_day(session.day)}**")
-    room_idx = cfg.rooms.index(session.room) if session.room in cfg.rooms else 0
+    day_rooms = cfg.rooms_for_day(session.day)
+    room_options = day_rooms if day_rooms else [session.room]
+    room_idx = room_options.index(session.room) if session.room in room_options else 0
     room = st.selectbox(
-        "会場", options=cfg.rooms, index=room_idx, key="edit_ss_room"
+        "会場", options=room_options, index=room_idx, key="edit_ss_room"
     )
     c1, c2 = st.columns(2)
     with c1:
